@@ -1,0 +1,415 @@
+name: Flutter CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, development, lab]
+  pull_request:
+    branches: [main, development]
+  workflow_dispatch:
+
+env:
+  APP_NAME: "MyFlutterApp"             # Used for APK file names & release titles (no spaces)
+  FLUTTER_VERSION: "3.47.6"
+  JAVA_VERSION: "17"
+  ANDROID_PACKAGE_NAME: "com.example.myflutterapp"  # Replace with your applicationId
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────
+  # 1. Analyze & Format
+  # ─────────────────────────────────────────────────────────────────
+  analyze:
+    name: Analyze & Format
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Flutter analyze
+        run: flutter analyze --no-fatal-infos
+
+  # ─────────────────────────────────────────────────────────────────
+  # 2. Test & Coverage
+  # ─────────────────────────────────────────────────────────────────
+  test:
+    name: Test & Coverage
+    runs-on: ubuntu-latest
+    needs: analyze
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run tests with coverage
+        run: flutter test --coverage
+
+      - name: Install lcov
+        run: sudo apt-get install -y lcov
+
+      - name: Print coverage summary
+        run: lcov --summary coverage/lcov.info
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: coverage/lcov.info
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────
+  # 3a. Build Android Debug APK
+  # ─────────────────────────────────────────────────────────────────
+  build-android-debug:
+    name: Build Android (Debug APK)
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build debug APK
+        run: flutter build apk --debug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-apk-${{ github.sha }}
+          path: build/app/outputs/flutter-apk/app-debug.apk
+          retention-days: 7
+
+  # ─────────────────────────────────────────────────────────────────
+  # 3b. Build Android Release APK + Publish GitHub Release & Firebase
+  # ─────────────────────────────────────────────────────────────────
+  build-android-release:
+    name: Build & Publish Android (Release APK)
+    runs-on: ubuntu-latest
+    needs: test
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Decode keystore & write key.properties (if configured)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          B64_LEN=$(printf %s "$KEYSTORE_BASE64" | wc -c | tr -d ' ')
+          if [ "$B64_LEN" -lt 100 ]; then
+            echo "Notice: KEYSTORE_BASE64 secret is not configured yet. Building release APK with fallback signing config."
+            exit 0
+          fi
+
+          mkdir -p android/app/jks
+          printf %s "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > android/app/jks/key.jks
+
+          MAGIC=$(head -c 4 android/app/jks/key.jks | od -An -tx1 | tr -d ' \n')
+          case "$MAGIC" in
+            feedfeed*) echo "Format: JKS (legacy Java KeyStore). OK." ;;
+            3082*)     echo "Format: PKCS12. OK." ;;
+            *)
+              echo "ERROR: Unrecognized keystore format (magic bytes: $MAGIC)."
+              exit 1
+              ;;
+          esac
+
+          cat > android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=jks/key.jks
+          EOF
+
+      - name: Extract app version from pubspec.yaml
+        id: app_version
+        run: |
+          RAW_VERSION=$(grep '^version:' pubspec.yaml | awk '{print $2}' | tr -d '\r')
+          BASE_VERSION=$(echo "$RAW_VERSION" | cut -d'+' -f1)
+          BUILD_NUMBER=$((GITHUB_RUN_NUMBER))
+          RELEASE_TAG="v${BASE_VERSION}.${BUILD_NUMBER}"
+          APK_FILENAME="${{ env.APP_NAME }}-${RELEASE_TAG}.apk"
+          echo "base_version=$BASE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "apk_filename=$APK_FILENAME" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: $RELEASE_TAG (build $BUILD_NUMBER)"
+
+      - name: Build release APK
+        run: |
+          flutter build apk --release \
+            --build-name=${{ steps.app_version.outputs.base_version }} \
+            --build-number=${{ steps.app_version.outputs.build_number }}
+          cp build/app/outputs/flutter-apk/app-release.apk "build/app/outputs/flutter-apk/${{ steps.app_version.outputs.apk_filename }}"
+          cp build/app/outputs/flutter-apk/app-release.apk build/app/outputs/flutter-apk/${{ env.APP_NAME }}-release.apk
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk-${{ steps.app_version.outputs.release_tag }}
+          path: |
+            build/app/outputs/flutter-apk/${{ steps.app_version.outputs.apk_filename }}
+            build/app/outputs/flutter-apk/${{ env.APP_NAME }}-release.apk
+          retention-days: 14
+
+      - name: Publish APK to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.app_version.outputs.release_tag }}
+          name: ${{ env.APP_NAME }} ${{ steps.app_version.outputs.release_tag }}
+          body: |
+            ## ${{ env.APP_NAME }} ${{ steps.app_version.outputs.release_tag }} (Build #${{ steps.app_version.outputs.build_number }})
+            - **Version**: `${{ steps.app_version.outputs.base_version }}+${{ steps.app_version.outputs.build_number }}`
+            - **Branch**: `${{ github.ref_name }}`
+            - **Commit**: `${{ github.sha }}`
+            - **Android Package**: `${{ env.ANDROID_PACKAGE_NAME }}`
+
+            ### 📥 Download APK
+            Download **`${{ steps.app_version.outputs.apk_filename }}`** (or `${{ env.APP_NAME }}-release.apk`) from the **Assets** section below to install directly on your Android device.
+          files: |
+            build/app/outputs/flutter-apk/${{ steps.app_version.outputs.apk_filename }}
+            build/app/outputs/flutter-apk/${{ env.APP_NAME }}-release.apk
+          draft: false
+          prerelease: ${{ github.ref != 'refs/heads/main' }}
+          generate_release_notes: true
+          make_latest: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check Firebase credentials
+        id: firebase_check
+        env:
+          FIREBASE_ANDROID_APP_ID: ${{ secrets.FIREBASE_ANDROID_APP_ID }}
+          FIREBASE_TOKEN: ${{ secrets.FIREBASE_TOKEN }}
+        run: |
+          if [ -n "$FIREBASE_ANDROID_APP_ID" ] && [ -n "$FIREBASE_TOKEN" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Notice: Firebase secrets not configured yet; skipping Firebase distribution."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Distribute to Firebase App Distribution
+        if: steps.firebase_check.outputs.enabled == 'true'
+        uses: wzieba/Firebase-Distribution-Github-Action@v1
+        with:
+          appId: ${{ secrets.FIREBASE_ANDROID_APP_ID }}
+          token: ${{ secrets.FIREBASE_TOKEN }}
+          groups: testers
+          file: build/app/outputs/flutter-apk/app-release.apk
+          releaseNotes: |
+            Branch: ${{ github.ref_name }}
+            Commit: ${{ github.sha }}
+            ${{ github.event.head_commit.message }}
+
+  # ─────────────────────────────────────────────────────────────────
+  # 3c. Build Android AAB (main branch, for Play Store)
+  # ─────────────────────────────────────────────────────────────────
+  build-android-aab:
+    name: Build Android (Release AAB)
+    runs-on: ubuntu-latest
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    outputs:
+      build_number: ${{ steps.build_num.outputs.build_number }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Decode keystore & write key.properties (if configured)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          B64_LEN=$(printf %s "$KEYSTORE_BASE64" | wc -c | tr -d ' ')
+          if [ "$B64_LEN" -lt 100 ]; then
+            echo "Notice: KEYSTORE_BASE64 secret is not configured yet. Building AAB with fallback signing config."
+            exit 0
+          fi
+
+          mkdir -p android/app/jks
+          printf %s "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > android/app/jks/key.jks
+          MAGIC=$(head -c 4 android/app/jks/key.jks | od -An -tx1 | tr -d ' \n')
+          case "$MAGIC" in
+            feedfeed*|3082*) echo "Keystore OK (format magic: $MAGIC)" ;;
+            *) echo "ERROR: Unrecognized keystore format ($MAGIC)."; exit 1 ;;
+          esac
+
+          cat > android/key.properties <<EOF
+          storePassword=$KEYSTORE_PASSWORD
+          keyPassword=$KEY_PASSWORD
+          keyAlias=$KEY_ALIAS
+          storeFile=jks/key.jks
+          EOF
+
+      - name: Compute build number
+        id: build_num
+        run: |
+          BUILD_NUMBER=$((GITHUB_RUN_NUMBER + 1000))
+          echo "build_number=$BUILD_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "Using versionCode=$BUILD_NUMBER"
+
+      - name: Build release AAB
+        run: flutter build appbundle --release --build-number=${{ steps.build_num.outputs.build_number }}
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-aab-${{ github.sha }}
+          path: build/app/outputs/bundle/release/app-release.aab
+          retention-days: 30
+
+  # ─────────────────────────────────────────────────────────────────
+  # 3d. Deploy AAB to Play Store (internal track, draft) — gated
+  # ─────────────────────────────────────────────────────────────────
+  deploy-play-store:
+    name: Deploy to Play Store (internal, draft)
+    runs-on: ubuntu-latest
+    needs: build-android-aab
+    environment: production
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Download AAB artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-aab-${{ github.sha }}
+          path: build/app/outputs/bundle/release/
+
+      - name: Check Play Store credentials
+        id: play_check
+        env:
+          PLAY_STORE_JSON_KEY: ${{ secrets.PLAY_STORE_JSON_KEY }}
+        run: |
+          if [ -n "$PLAY_STORE_JSON_KEY" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Notice: PLAY_STORE_JSON_KEY secret not configured yet; skipping Play Store upload."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload AAB to Play Store
+        if: steps.play_check.outputs.enabled == 'true'
+        uses: r0adkll/upload-google-play@v1
+        with:
+          serviceAccountJsonPlainText: ${{ secrets.PLAY_STORE_JSON_KEY }}
+          packageName: ${{ env.ANDROID_PACKAGE_NAME }}
+          releaseFiles: build/app/outputs/bundle/release/app-release.aab
+          track: internal
+          status: draft
+          releaseName: "v${{ needs.build-android-aab.outputs.build_number }} (${{ github.sha }})"
+
+  # ─────────────────────────────────────────────────────────────────
+  # 4. Build iOS (no codesign)
+  # ─────────────────────────────────────────────────────────────────
+  build-ios:
+    name: Build iOS (no codesign)
+    runs-on: macos-latest
+    needs: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Cache CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ios/Pods
+          key: pods-${{ hashFiles('ios/Podfile.lock') }}
+          restore-keys: pods-
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build iOS (no codesign)
+        run: flutter build ios --no-codesign --debug

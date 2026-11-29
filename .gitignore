@@ -1,0 +1,16 @@
+# Private / local-only notes (not published)
+CICDdoc.md
+
+# macOS
+.DS_Store
+
+# Never commit signing material or credentials
+*.jks
+*.keystore
+*.p8
+*.p12
+*.mobileprovision
+key.properties
+*service-account*.json
+.env
+.env.*
