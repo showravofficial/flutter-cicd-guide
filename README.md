@@ -4,6 +4,8 @@ A ready-to-use **GitHub Actions** pipeline for Flutter apps, with a full walkthr
 
 On every push or pull request it **analyzes**, **tests** and **builds** your app for Android and iOS. Depending on the branch, it also **publishes release APKs** to GitHub Releases, **sends builds to testers** through Firebase App Distribution, and **uploads signed App Bundles to Google Play**, with a manual approval step before anything reaches the Play Store.
 
+**Author:** [Mir Md Mosarof Hossan Showrav](https://www.linkedin.com/in/the-showrav/) · Flutter Developer
+
 > All names in this repository (`MyFlutterApp`, `com.example.myflutterapp`, `<your-username>`, and so on) are **placeholders**. Replace them with your own values. No real credentials, keys or project identifiers are included.
 
 ---
@@ -540,6 +542,18 @@ The template is deliberately small. Here are common additions you can paste into
 ## Contributing
 
 Issues and pull requests are welcome. If you add a useful job (for example TestFlight, web deploy or desktop builds), please document it in this README as well.
+
+---
+
+## Author
+
+**Mir Md Mosarof Hossan Showrav**
+Flutter Developer
+
+- 📧 Email: [showravofficial@gmail.com](mailto:showravofficial@gmail.com)
+- 💼 LinkedIn: [linkedin.com/in/the-showrav](https://www.linkedin.com/in/the-showrav/)
+
+If this guide helped you, consider giving the repository a ⭐.
 
 ---
 
